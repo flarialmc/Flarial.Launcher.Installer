@@ -1,45 +1,61 @@
-name: Workflow
+name: Build launcher installer
+
 on:
   push:
-    branches: ["main"]
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: windows-latest
-    env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-    steps: 
+    timeout-minutes: 15
+    steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - name: Verify
-        shell: pwsh
-        run: |
-          $Message = "${{ github.event.head_commit.message }}"
-          
-          if ($Message -notlike 'release:*') 
-          { 
-              Write-Host "Not a release commit, cancelling."
-              gh run cancel "${{ github.run_id }}"
-              gh run watch "${{ github.run_id }}"
-              exit 0 
-          }
-
-          Write-Host "A release commit, proceeding."
-
-      - name: .NET
+      - name: Set up .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: latest
-        
-      - name: Build
-        shell: pwsh
-        run: |
-          dotnet publish "src/Flarial.Launcher.Installer.csproj"
-  
-      - name: Token
+          dotnet-version: 10.0.x
+
+      - name: Cache NuGet packages
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/NuGet.Config', '**/Directory.Packages.props', '**/packages.lock.json', '**/global.json') }}
+          restore-keys: nuget-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build Windows installer
+        run: dotnet publish src/Flarial.Launcher.Installer.csproj --configuration Release --output publish
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: flarial-launcher-installer
+          path: publish/Flarial.Launcher.Installer.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:')
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download installer
+        uses: actions/download-artifact@v8
+        with:
+          name: flarial-launcher-installer
+          path: publish
+
+      - name: Get CDN token
         uses: actions/create-github-app-token@v3
         id: token
         with:
@@ -48,25 +64,21 @@ jobs:
           owner: flarialmc
           repositories: newcdn
 
-      - name: CDN
+      - name: Check out CDN
         uses: actions/checkout@v7
         with:
-          repository: 'flarialmc/newcdn'
-          ref: 'main'
-          path: 'cdn'
+          repository: flarialmc/newcdn
+          ref: main
+          path: cdn
           token: ${{ steps.token.outputs.token }}
 
       - name: Deploy
         shell: pwsh
         run: |
-          $Path = "$(Get-Location)\src\bin\Release\publish\Flarial.Launcher.Installer.exe"
-          Move-Item "$Path" "cdn\launcher\Flarial.Launcher.Installer.exe" -Force
-
-          Set-Location "cdn"
-
-          git config --global user.name "GitHub Actions Bot"
-          git config --global user.email "actions@example.com"
-
-          git add "launcher\Flarial.Launcher.Installer.exe"
+          Move-Item "publish/Flarial.Launcher.Installer.exe" "cdn/launcher/Flarial.Launcher.Installer.exe" -Force
+          Set-Location cdn
+          git config user.name "GitHub Actions Bot"
+          git config user.email "actions@example.com"
+          git add "launcher/Flarial.Launcher.Installer.exe"
           git commit -m "Update Launcher Installer"
           git push
